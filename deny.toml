@@ -18,13 +18,8 @@ deny = [
     # TLS is rustls-only: native-tls and OpenSSL drag in a C TLS stack.
     { crate = "native-tls", reason = "TLS is rustls-only" },
     { crate = "openssl-sys", reason = "TLS is rustls-only" },
-    # The crypto provider is ring, named explicitly at every TLS entry point.
-    # aws-lc only arrives through a dependency's default features, and then it
-    # is a second C crypto library that is built on every consumer's machine
-    # but never called.
-    { crate = "aws-lc-sys", reason = "the crypto provider is ring; disable the dependency's default features" },
-    { crate = "aws-lc-fips-sys", reason = "the crypto provider is ring" },
-    { crate = "aws-lc-rs", reason = "the crypto provider is ring" },
+    # The crypto provider is aws-lc-rs, named explicitly at every TLS entry
+    # point (rustls deprecated its ring provider in 0.23.48).
 ]
 
 # zstd is used to encode only; these features compile C decoders and

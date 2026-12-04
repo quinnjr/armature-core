@@ -10,6 +10,11 @@ Changes at or before `0.6.0` are recorded in the workspace
 
 ## [Unreleased]
 
+### Changed
+
+- TLS now uses rustls's `aws-lc-rs` crypto provider instead of `ring` (rustls 0.23.48 deprecated `ring`: no post-quantum key exchange). This covers `TlsConfig`, the HTTPS listeners, HTTP/3 (`quinn` with `rustls-aws-lc-rs`) and `self-signed-certs` (`rcgen` with `aws_lc_rs`). Building now compiles `aws-lc-sys` (needs a C compiler). `deny.toml` no longer bans `aws-lc-*`.
+- Raised the MSRV to Rust 1.100 (`rust-version = "1.100"`); the CI MSRV job now checks on 1.100.0.
+
 ## [0.13.0] - 2026-10-31
 
 ### Security

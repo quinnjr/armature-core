@@ -3,7 +3,7 @@
 //! This module provides TLS certificate management and HTTPS server configuration.
 
 use crate::Error;
-use rustls::{ServerConfig, crypto::ring::default_provider};
+use rustls::{ServerConfig, crypto::aws_lc_rs::default_provider};
 use rustls_pki_types::{
     CertificateDer, PrivateKeyDer,
     pem::{Error as PemError, PemObject},

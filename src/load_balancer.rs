@@ -480,25 +480,16 @@ impl LoadBalancer {
     /// a distinct state transition.
     #[inline]
     fn next_random(&self) -> u64 {
-        // An explicit CAS loop rather than `fetch_update`, which newer
-        // toolchains deprecate (renamed `try_update`) while the MSRV predates
-        // the new name.
-        let mut state = self.random_state.load(Ordering::Relaxed);
-        loop {
-            let mut x = state;
+        fn xorshift(mut x: u64) -> u64 {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            match self.random_state.compare_exchange_weak(
-                state,
-                x,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return x,
-                Err(actual) => state = actual,
-            }
+            x
         }
+        xorshift(
+            self.random_state
+                .update(Ordering::Relaxed, Ordering::Relaxed, xorshift),
+        )
     }
 
     /// Get total connections across all workers.

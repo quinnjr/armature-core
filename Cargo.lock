@@ -74,7 +74,7 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
 name = "armature-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "armature-h1",
  "async-trait",
@@ -129,9 +129,9 @@ dependencies = [
 
 [[package]]
 name = "armature-h1"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e49a0785bb0ba7e33e26b1b156f0197240a8de1c7b73de7b989555921ced7169"
+checksum = "59456be3ce92718a55e4cf167d5f31777e96d7a67ef2852de5243573ef35c369"
 dependencies = [
  "bytes",
  "core_affinity",
@@ -1687,7 +1687,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

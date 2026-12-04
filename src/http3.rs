@@ -1685,7 +1685,7 @@ mod tests {
     #[cfg(all(feature = "http3", feature = "self-signed-certs"))]
     #[test]
     fn test_configure_quinn_negotiates_h3_only() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tls = crate::TlsConfig::self_signed(&["localhost"]).expect("cert");
         let shared = tls.server_config.clone();
         let router = std::sync::Arc::new(crate::route_cache::OptimizedRouter::from_router(
@@ -1704,7 +1704,7 @@ mod tests {
     /// A cert, its TLS config for the server, and a QUIC client trusting it.
     #[cfg(all(feature = "http3", feature = "self-signed-certs"))]
     fn quic_pair() -> (crate::TlsConfig, quinn::ClientConfig) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
             .unwrap()

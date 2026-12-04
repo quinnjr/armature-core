@@ -82,20 +82,21 @@ tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
 tracing-appender = "0.2"
 
 # TLS/HTTPS support
-# Default features off: rustls and tokio-rustls default to the aws-lc provider,
-# which would build a second C crypto library that is never called — every TLS
-# entry point names ring explicitly (`src/tls.rs`). `deny.toml` bans aws-lc-sys
-# so a dependency's defaults cannot bring it back unnoticed.
-rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# The crypto provider is aws-lc-rs (rustls deprecated its ring provider in
+# 0.23.48: no post-quantum key exchange). Default features stay off so only
+# the features used here are enabled, and every TLS entry point names the
+# provider explicitly (`src/tls.rs`). `deny.toml` bans ring so a dependency's
+# defaults cannot bring a second crypto library back unnoticed.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 # PEM parsing via `PemObject` (replaces the unmaintained `rustls-pemfile`).
 rustls-pki-types = { version = "1.12", features = ["std"] }
-rcgen = { version = "0.14", optional = true }
+rcgen = { version = "0.14", optional = true, default-features = false, features = ["pem", "aws_lc_rs"] }
 
 # HTTP/3 (QUIC) support - optional
 # Server endpoint only: quinn's default `platform-verifier` is client-side
 # OS trust-store code this crate never uses.
-quinn = { version = "0.11", optional = true, default-features = false, features = ["log", "runtime-tokio", "rustls-ring"] }
+quinn = { version = "0.11", optional = true, default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 

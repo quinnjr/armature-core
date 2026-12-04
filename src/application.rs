@@ -4526,12 +4526,13 @@ mod tests {
 
         // Named explicitly, matching `TlsConfig`: rustls refuses to pick a
         // process-level provider on its own.
-        let base =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("ring provider supports the default protocol versions")
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(NoCertResolver));
+        let base = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs provider supports the default protocol versions")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(NoCertResolver));
 
         let mut offering_h2 = base.clone();
         offering_h2.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -5650,7 +5651,7 @@ mod tests {
     #[cfg(feature = "self-signed-certs")]
     #[tokio::test]
     async fn listen_with_config_refuses_a_redirect_without_allowed_hosts() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let Ok(tls) = crate::TlsConfig::self_signed(&["localhost"]) else {
             return;
         };

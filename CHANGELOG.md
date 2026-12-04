@@ -10,6 +10,10 @@ Changes at or before `0.6.0` are recorded in the workspace
 
 ## [Unreleased]
 
+### Changed
+
+- Raised the MSRV to Rust 1.100 (`rust-version = "1.100"`); the CI MSRV job now checks on 1.100.0.
+
 ## [0.13.0] - 2026-10-31
 
 ### Security

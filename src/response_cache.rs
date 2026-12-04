@@ -1428,13 +1428,7 @@ impl ResponseCache {
         let has_cookie = request.headers.get("cookie").is_some();
         let sets_cookie =
             !response.cookies.is_empty() || response_header(response, "set-cookie").is_some();
-        if (has_cookie || sets_cookie)
-            && !cache_control.as_ref().is_some_and(CacheControl::is_public)
-        {
-            return false;
-        }
-
-        true
+        !(has_cookie || sets_cookie) || cache_control.as_ref().is_some_and(CacheControl::is_public)
     }
 
     /// Evict the oldest entry from the cache.

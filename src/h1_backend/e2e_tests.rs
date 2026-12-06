@@ -1137,23 +1137,38 @@ async fn dropping_the_serve_future_stops_the_listener() {
     // Retried rather than checked once: the workers are OS threads unwinding
     // asynchronously, so the listener closes shortly after the drop rather
     // than during it.
-    let mut refused = false;
-    for _ in 0..100 {
-        match tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(addr))
-            .await
-        {
-            Ok(Err(_)) => {
-                refused = true;
-                break;
-            }
-            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+    //
+    // Either of two facts proves the listener is closed. The port can be bound
+    // again, which no platform this runs on allows while a listener holds it.
+    // Or a connect is refused. The connect alone is not enough on Windows: it
+    // retries the SYN after an RST, so a refused connect to loopback takes
+    // about 2s to fail, and a per-attempt timeout below that never sees the
+    // refusal at all. Hence the per-attempt bound well above 2s, inside an
+    // overall deadline.
+    const DEADLINE: Duration = Duration::from_secs(10);
+    const CONNECT_BOUND: Duration = Duration::from_secs(5);
+    let start = std::time::Instant::now();
+    let mut last = String::from("no attempt made");
+    let closed = loop {
+        if std::net::TcpListener::bind(addr).is_ok() {
+            break true;
         }
-    }
+        match tokio::time::timeout(CONNECT_BOUND, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Err(_)) => break true,
+            Ok(Ok(_)) => last = String::from("connect succeeded"),
+            Err(_) => last = format!("connect neither succeeded nor failed in {CONNECT_BOUND:?}"),
+        }
+        if start.elapsed() >= DEADLINE {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert!(
-        refused,
-        "the listener on {addr} was still accepting 5s after the serve future \
-         was dropped, so a cancelled `listen_on` leaves a bound socket and \
-         workers still serving requests nobody is waiting for"
+        closed,
+        "the listener on {addr} was still accepting {:?} after the serve future \
+         was dropped ({last}), so a cancelled `listen_on` leaves a bound socket \
+         and workers still serving requests nobody is waiting for",
+        start.elapsed()
     );
 }
 

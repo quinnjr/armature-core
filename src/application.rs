@@ -5807,6 +5807,57 @@ mod tests {
         );
     }
 
+    /// A signal that has already completed must not hide a failure to bind:
+    /// the listener is bound first, and the signal is only looked at once
+    /// serving would begin. Repeated, because the hyper path used to race the
+    /// two in a `select!` that picks its first branch at random.
+    #[tokio::test]
+    async fn a_completed_signal_does_not_hide_a_bind_error() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = occupied.local_addr().expect("addr");
+        for _ in 0..32 {
+            let served = Application::new(Container::new(), Router::new())
+                .listen_with_shutdown(addr, std::future::ready(()))
+                .await;
+            assert!(
+                matches!(served, Err(Error::Io(_))),
+                "expected the bind error, got {served:?}"
+            );
+        }
+    }
+
+    /// The same for the HTTPS listener.
+    #[cfg(feature = "self-signed-certs")]
+    #[tokio::test]
+    async fn a_completed_signal_does_not_hide_an_https_bind_error() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let tls = crate::TlsConfig::self_signed(&["localhost"]).expect("cert");
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = occupied.local_addr().expect("addr");
+        for _ in 0..32 {
+            let served = Application::new(Container::new(), Router::new())
+                .listen_https_with_shutdown(addr, tls.clone(), std::future::ready(()))
+                .await;
+            assert!(
+                matches!(served, Err(Error::Io(_))),
+                "expected the bind error, got {served:?}"
+            );
+        }
+    }
+
+    /// With the address free, a completed signal stops the server at once and
+    /// cleanly, on either backend.
+    #[tokio::test]
+    async fn a_completed_signal_stops_a_bound_server_cleanly() {
+        let served = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Application::new(Container::new(), Router::new())
+                .listen_with_shutdown(([127, 0, 0, 1], 0), std::future::ready(())),
+        )
+        .await
+        .expect("returned within 5s");
+        assert!(served.is_ok(), "{served:?}");
+    }
     /// The canonical path, not the raw one, is what handlers see.
     #[tokio::test]
     async fn the_handler_sees_the_canonical_target_with_its_query() {

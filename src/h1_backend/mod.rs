@@ -46,4 +46,4 @@ pub(crate) mod serve;
 #[cfg(test)]
 mod shutdown_tests;
 
-pub(crate) use serve::{h1_config, serve};
+pub(crate) use serve::h1_config;

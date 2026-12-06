@@ -9,7 +9,7 @@
 //! no synchronization, and handler futures need not be `Send`.
 //!
 //! Blocking is exactly what must not happen on the multi-threaded runtime the
-//! caller is already inside, so [`serve`] hands the whole server to a
+//! caller is already inside, so [`serve_bound_until`] hands the whole server to a
 //! dedicated thread and awaits its result over a channel.
 //! `Application::listen_on` keeps its `async fn` signature and its behaviour
 //! of running until shutdown. The thread is deliberately not one from the
@@ -188,7 +188,8 @@ pub(crate) fn h1_config(
 }
 
 /// Serve `cfg` with `state` until shutdown, without blocking the caller's
-/// runtime.
+/// runtime, reporting the bound address and a shutdown handle before it starts
+/// serving.
 ///
 /// `h2` serves the connections `armature-h1` classifies as HTTP/2 — reached
 /// via ALPN when TLS is configured on `cfg`, or via the h2c preface when
@@ -197,31 +198,21 @@ pub(crate) fn h1_config(
 /// [`H2ConnectionServer`]). Pass `None` to close them instead, which is what a
 /// plain HTTP/1 listener wants.
 ///
-/// Dropping this future stops the server. That is worth stating because it is
-/// not what cancelling a future normally achieves here: `armature-h1`'s workers
-/// are OS threads it owns, not tasks, and the future being dropped is only
-/// awaiting the thread they were launched from — cancelling it
-/// reaches none of them. So the future carries a guard that signals shutdown on
-/// drop, which is what makes the idiom every caller already writes
-/// (`select! { _ = app.listen_on(addr) => {}, _ = ctrl_c() => {} }`) actually
-/// close the listener instead of leaving it bound and the workers serving.
-pub(crate) async fn serve(
-    cfg: Config,
-    state: ServeState,
-    h2: Option<H2ConnectionServer>,
-) -> Result<(), crate::Error> {
-    serve_bound(cfg, state, h2, |_, _| {}).await
-}
-
-/// [`serve`], reporting the bound address and a shutdown handle before it
-/// starts serving.
-///
 /// `on_bound` runs once, after the listener exists and before the first accept.
 /// Both of its arguments are unobtainable at any later moment: `Server::bind`
 /// resolves `:0` to a real port here, and this function does not return until
 /// the server stops — so without the [`ServerHandle`] there is nothing a caller
-/// could ever stop it *deliberately* with. Dropping this future stops it too,
-/// via [`ShutdownOnDrop`]; see [`serve`] for why that needs arranging.
+/// could ever stop it *deliberately* with.
+///
+/// Dropping this future stops the server. That is worth stating because it is
+/// not what cancelling a future normally achieves here: `armature-h1`'s workers
+/// are OS threads it owns, not tasks, and the future being dropped is only
+/// awaiting the thread they were launched from — cancelling it
+/// reaches none of them. So the future carries a guard ([`ShutdownOnDrop`])
+/// that signals shutdown on drop, which is what makes the idiom every caller
+/// already writes
+/// (`select! { _ = app.listen_on(addr) => {}, _ = ctrl_c() => {} }`) actually
+/// close the listener instead of leaving it bound and the workers serving.
 pub(crate) async fn serve_bound(
     cfg: Config,
     state: ServeState,

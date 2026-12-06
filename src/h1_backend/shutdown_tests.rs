@@ -192,136 +192,266 @@ fn dropping_the_serve_future_stops_every_worker() {
     });
 }
 
-/// `listen_with_shutdown`'s signal stops the server gracefully: a request
-/// already being handled when the signal fires is answered in full, and the
-/// listen future resolves `Ok` only after that, with every worker stopped.
-#[test]
-fn graceful_shutdown_lets_an_in_flight_request_complete() {
-    use crate::{Application, Container};
-    use tokio::sync::{Notify, oneshot};
+/// A client connection, plain or TLS.
+trait Conn: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Conn for T {}
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("runtime");
-    rt.block_on(async {
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let mut router = Router::new();
-        {
-            let (entered, release) = (entered.clone(), release.clone());
-            router.get("/slow", move |_req: HttpRequest| {
-                let (entered, release) = (entered.clone(), release.clone());
-                async move {
-                    entered.notify_one();
-                    release.notified().await;
-                    Ok::<_, Error>(HttpResponse::ok().with_body(b"finished".to_vec()))
-                }
-            });
+/// How a test client reaches the server: over plain TCP, or over TLS trusting
+/// the server's self-signed certificate.
+#[derive(Clone)]
+enum Client {
+    Plain,
+    #[cfg(feature = "self-signed-certs")]
+    Tls(tokio_rustls::TlsConnector),
+}
+
+impl Client {
+    async fn connect(&self, addr: SocketAddr) -> Box<dyn Conn> {
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        match self {
+            Client::Plain => Box::new(tcp),
+            #[cfg(feature = "self-signed-certs")]
+            Client::Tls(connector) => {
+                let name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+                Box::new(connector.connect(name, tcp).await.expect("TLS handshake"))
+            }
         }
-        let app = Application::new(Container::new(), router);
+    }
+}
 
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let (bound_tx, bound_rx) = oneshot::channel();
-        let server = tokio::spawn(async move {
-            let mut bound_tx = Some(bound_tx);
-            app.listen_on_h1_until(
-                "127.0.0.1:0".parse().expect("addr"),
-                async move {
-                    let _ = stop_rx.await;
-                },
-                move |addr, handle| {
-                    let _ = bound_tx.take().expect("bound once").send((addr, handle));
-                },
-            )
-            .await
-        });
-        let (addr, handle): (SocketAddr, armature_h1::ServerHandle) =
-            tokio::time::timeout(Duration::from_secs(5), bound_rx)
-                .await
-                .expect("bound within 5s")
-                .expect("bind address");
-
-        let mut conn = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        conn.write_all(b"GET /slow HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
-            .await
-            .expect("write");
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .expect("the handler started within 5s");
-
-        stop_tx
-            .send(())
-            .expect("server still listening for the signal");
-        let start = Instant::now();
-        while !handle.is_shutting_down() {
-            assert!(
-                start.elapsed() < STOP_BOUND,
-                "the signal never reached the server"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(
-            !server.is_finished(),
-            "the listen future resolved while a request was still in flight"
-        );
-
-        release.notify_one();
-        let mut response = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut response))
-            .await
-            .expect("response within 5s")
-            .expect("read");
-        let response = String::from_utf8_lossy(&response);
-        assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
-        assert!(response.ends_with("finished"), "{response:?}");
-
-        let served = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .expect("the listen future resolved within 5s of the drain")
-            .expect("server task");
-        assert!(
-            served.is_ok(),
-            "a signalled shutdown is a clean exit: {served:?}"
-        );
-        tokio::task::spawn_blocking(move || assert_port_freed(addr))
-            .await
-            .expect("port check");
-    });
+/// A fresh self-signed certificate: the server's config and a client that
+/// trusts exactly that certificate.
+#[cfg(feature = "self-signed-certs")]
+fn tls_pair() -> (crate::TlsConfig, Client) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let key = rcgen::KeyPair::generate().expect("key");
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+        .expect("params")
+        .self_signed(&key)
+        .expect("cert");
+    let tls =
+        crate::TlsConfig::from_pem_bytes(cert.pem().as_bytes(), key.serialize_pem().as_bytes())
+            .expect("tls config");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone()).expect("root");
+    let client = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    (
+        tls,
+        Client::Tls(tokio_rustls::TlsConnector::from(Arc::new(client))),
+    )
 }
 
 /// What `listen_with_shutdown` is started with, and what the test holds to
 /// stop it.
 struct Graceful {
     addr: SocketAddr,
+    handle: armature_h1::ServerHandle,
     stop: tokio::sync::oneshot::Sender<()>,
     server: JoinHandle<Result<(), Error>>,
 }
 
-/// Run `app.listen_on_h1_until` until [`Graceful::stop`] is used, and wait
-/// until it reports its address.
-async fn spawn_graceful(app: crate::Application) -> Graceful {
+/// Run the application's graceful listener (HTTPS when `tls` is given) until
+/// [`Graceful::stop`] is used, and wait until it reports its address.
+async fn spawn_graceful(app: crate::Application, tls: Option<crate::TlsConfig>) -> Graceful {
     let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let mut bound_tx = Some(bound_tx);
-        app.listen_on_h1_until(
-            "127.0.0.1:0".parse().expect("addr"),
-            async move {
-                let _ = stop_rx.await;
-            },
-            move |addr, _| {
-                let _ = bound_tx.take().expect("bound once").send(addr);
-            },
-        )
-        .await
+        let addr = "127.0.0.1:0".parse().expect("addr");
+        let signal = async move {
+            let _ = stop_rx.await;
+        };
+        let on_bound = move |addr, handle| {
+            let _ = bound_tx.take().expect("bound once").send((addr, handle));
+        };
+        match tls {
+            None => app.listen_on_h1_until(addr, signal, on_bound).await,
+            Some(tls) => {
+                app.listen_https_h1_until(addr, tls, false, signal, on_bound)
+                    .await
+            }
+        }
     });
-    let addr = tokio::time::timeout(Duration::from_secs(5), bound_rx)
+    let (addr, handle) = tokio::time::timeout(Duration::from_secs(5), bound_rx)
         .await
         .expect("bound within 5s")
         .expect("bind address");
-    Graceful { addr, stop, server }
+    Graceful {
+        addr,
+        handle,
+        stop,
+        server,
+    }
+}
+
+/// A request already being handled when the signal fires is answered in full,
+/// and the listen future resolves `Ok` only after that, with every worker
+/// stopped. Shared by the plain and TLS tests.
+async fn graceful_shutdown_completes_an_in_flight_request(
+    client: Client,
+    tls: Option<crate::TlsConfig>,
+) {
+    use crate::{Application, Container};
+    use tokio::sync::Notify;
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut router = Router::new();
+    {
+        let (entered, release) = (entered.clone(), release.clone());
+        router.get("/slow", move |_req: HttpRequest| {
+            let (entered, release) = (entered.clone(), release.clone());
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok::<_, Error>(HttpResponse::ok().with_body(b"finished".to_vec()))
+            }
+        });
+    }
+    let Graceful {
+        addr,
+        handle,
+        stop,
+        server,
+    } = spawn_graceful(Application::new(Container::new(), router), tls).await;
+
+    let mut conn = client.connect(addr).await;
+    conn.write_all(b"GET /slow HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write");
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the handler started within 5s");
+
+    stop.send(())
+        .expect("server still listening for the signal");
+    let start = Instant::now();
+    while !handle.is_shutting_down() {
+        assert!(
+            start.elapsed() < STOP_BOUND,
+            "the signal never reached the server"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !server.is_finished(),
+        "the listen future resolved while a request was still in flight"
+    );
+
+    release.notify_one();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut response))
+        .await
+        .expect("response within 5s")
+        // A TLS peer that closes without close_notify reads as an error after
+        // the data; the response is what is being checked.
+        .ok();
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert!(response.ends_with("finished"), "{response:?}");
+
+    let served = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("the listen future resolved within 5s of the drain")
+        .expect("server task");
+    assert!(
+        served.is_ok(),
+        "a signalled shutdown is a clean exit: {served:?}"
+    );
+    tokio::task::spawn_blocking(move || assert_port_freed(addr))
+        .await
+        .expect("port check");
+}
+
+fn multi_thread_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+/// `listen_with_shutdown`'s signal stops the server gracefully.
+#[test]
+fn graceful_shutdown_lets_an_in_flight_request_complete() {
+    multi_thread_runtime().block_on(graceful_shutdown_completes_an_in_flight_request(
+        Client::Plain,
+        None,
+    ));
+}
+
+/// The same over TLS, which is what `listen_https_with_shutdown` serves.
+#[cfg(feature = "self-signed-certs")]
+#[test]
+fn graceful_https_shutdown_lets_an_in_flight_request_complete() {
+    let (tls, client) = tls_pair();
+    multi_thread_runtime().block_on(graceful_shutdown_completes_an_in_flight_request(
+        client,
+        Some(tls),
+    ));
+}
+
+/// The public `listen_https_with_shutdown`, end to end: it serves a TLS
+/// request, stops when the signal completes, and lets go of its port.
+#[cfg(feature = "self-signed-certs")]
+#[test]
+fn listen_https_with_shutdown_serves_until_the_signal_then_frees_the_port() {
+    use crate::{Application, Container};
+
+    let (tls, client) = tls_pair();
+    multi_thread_runtime().block_on(async {
+        // No callback on the public method, so choose the port up front.
+        let addr = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe");
+            probe.local_addr().expect("addr")
+        };
+        let mut router = Router::new();
+        router.get("/", ok);
+        let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(
+            Application::new(Container::new(), router).listen_https_with_shutdown(
+                addr,
+                tls,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            ),
+        );
+
+        let start = Instant::now();
+        let mut conn = loop {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(_) => break client.connect(addr).await,
+                Err(e) => {
+                    assert!(start.elapsed() < Duration::from_secs(5), "never bound: {e}");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        conn.write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write");
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut response))
+            .await
+            .expect("response within 5s")
+            .ok();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+
+        stop.send(())
+            .expect("server still listening for the signal");
+        let served = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the listen future resolved within 5s of the signal")
+            .expect("server task");
+        assert!(served.is_ok(), "{served:?}");
+        tokio::task::spawn_blocking(move || assert_port_freed(addr))
+            .await
+            .expect("port check");
+    });
 }
 
 /// An idle keep-alive connection must not hold the shutdown for the whole
@@ -337,20 +467,16 @@ async fn spawn_graceful(app: crate::Application) -> Graceful {
 fn graceful_shutdown_does_not_wait_for_an_idle_keep_alive_connection() {
     use crate::{Application, Container};
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("runtime");
-    rt.block_on(async {
+    multi_thread_runtime().block_on(async {
         let mut router = Router::new();
         router.get("/", ok);
-        let Graceful { addr, stop, server } =
-            spawn_graceful(Application::new(Container::new(), router)).await;
+        let Graceful {
+            addr, stop, server, ..
+        } = spawn_graceful(Application::new(Container::new(), router), None).await;
 
         // A keep-alive exchange, read to the end of its body, so the
         // connection is idle by the time the signal fires.
-        let mut conn = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let mut conn = Client::Plain.connect(addr).await;
         conn.write_all(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
             .await
             .expect("write");

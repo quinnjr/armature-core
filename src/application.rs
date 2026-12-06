@@ -1421,7 +1421,7 @@ impl Application {
         #[cfg(feature = "h1-backend")]
         let served = self.listen_on_h1(addr).await;
         #[cfg(not(feature = "h1-backend"))]
-        let served = self.listen_on_hyper(addr).await;
+        let served = self.listen_on_hyper(addr, std::future::pending()).await;
         served
     }
 
@@ -1463,10 +1463,7 @@ impl Application {
         #[cfg(feature = "h1-backend")]
         let served = self.listen_on_h1_until(addr, signal, |_, _| {}).await;
         #[cfg(not(feature = "h1-backend"))]
-        let served = tokio::select! {
-            served = self.listen_on_hyper(addr) => served,
-            () = signal => Ok(()),
-        };
+        let served = self.listen_on_hyper(addr, signal).await;
         served
     }
 
@@ -1513,7 +1510,11 @@ impl Application {
     /// The path taken with the `h1-backend` feature off, unchanged from before
     /// that feature existed.
     #[cfg(not(feature = "h1-backend"))]
-    async fn listen_on_hyper(self, addr: SocketAddr) -> Result<(), Error> {
+    async fn listen_on_hyper(
+        self,
+        addr: SocketAddr,
+        signal: impl std::future::Future<Output = ()>,
+    ) -> Result<(), Error> {
         debug!(address = %addr, "Binding to address");
         let listener = TcpListener::bind(addr).await?;
 
@@ -1540,10 +1541,14 @@ impl Application {
         );
         let pipeline_stats = Arc::clone(&self.pipeline_stats);
         let limit = ConnectionLimit::new(self.pipeline_config.max_connections);
+        let mut signal = std::pin::pin!(signal);
 
         loop {
-            let permit = limit.acquire().await;
-            let (stream, client_addr) = accept_tcp(&listener).await;
+            let Some((permit, stream, client_addr)) =
+                accept_until(&limit, &listener, signal.as_mut()).await
+            else {
+                return Ok(());
+            };
             trace!(client_address = %client_addr, "Connection accepted");
 
             // Apply TCP_NODELAY if configured
@@ -1646,7 +1651,34 @@ impl Application {
         #[cfg(feature = "h1-backend")]
         let served = self.listen_https_h1(addr, tls_config, false).await;
         #[cfg(not(feature = "h1-backend"))]
-        let served = self.listen_https_hyper(addr, tls_config).await;
+        let served = self
+            .listen_https_hyper(addr, tls_config, std::future::pending())
+            .await;
+        served
+    }
+
+    /// [`listen_https_on`](Self::listen_https_on) until `signal` completes,
+    /// then shut down gracefully: the TLS counterpart of
+    /// [`listen_with_shutdown`](Self::listen_with_shutdown), which describes
+    /// what stopping means on each backend, how long it may take, and what
+    /// happens to the future if it is dropped instead.
+    ///
+    /// Like [`listen_https`](Self::listen_https), the listener serves HTTP/1.1
+    /// only and advertises only `http/1.1` over ALPN.
+    pub async fn listen_https_with_shutdown(
+        self,
+        addr: impl Into<SocketAddr>,
+        tls_config: TlsConfig,
+        signal: impl std::future::Future<Output = ()>,
+    ) -> Result<(), Error> {
+        let addr = addr.into();
+        // See `listen_on` for the binding-then-`served` shape.
+        #[cfg(feature = "h1-backend")]
+        let served = self
+            .listen_https_h1_until(addr, tls_config, false, signal, |_, _| {})
+            .await;
+        #[cfg(not(feature = "h1-backend"))]
+        let served = self.listen_https_hyper(addr, tls_config, signal).await;
         served
     }
 
@@ -1668,6 +1700,23 @@ impl Application {
         tls_config: TlsConfig,
         with_h2: bool,
     ) -> Result<(), Error> {
+        self.listen_https_h1_until(addr, tls_config, with_h2, std::future::pending(), |_, _| {})
+            .await
+    }
+
+    /// [`listen_https_h1`](Self::listen_https_h1), stopping gracefully once
+    /// `signal` completes, and reporting the bound address and the server's
+    /// handle before serving starts, like
+    /// [`listen_on_h1_until`](Self::listen_on_h1_until).
+    #[cfg(feature = "h1-backend")]
+    pub(crate) async fn listen_https_h1_until(
+        self,
+        addr: SocketAddr,
+        tls_config: TlsConfig,
+        with_h2: bool,
+        signal: impl std::future::Future<Output = ()>,
+        on_bound: impl FnOnce(SocketAddr, armature_h1::ServerHandle),
+    ) -> Result<(), Error> {
         let state = self.serve_state();
         // The ALPN offer has to match what the fallback will actually do with
         // an `h2` connection: when it closes them, offering `h2` is a promise
@@ -1684,7 +1733,7 @@ impl Application {
             Http2Builder::with_stats(self.http2_config.clone(), Arc::clone(&self.http2_stats))
                 .connection_server(&self.pipeline_config, self.max_body_size)
         });
-        crate::h1_backend::serve(cfg, state, h2).await
+        crate::h1_backend::serve::serve_bound_until(cfg, state, h2, signal, on_bound).await
     }
 
     /// `listen_https` over `hyper::server::conn::http1`.
@@ -1693,6 +1742,7 @@ impl Application {
         self,
         addr: SocketAddr,
         tls_config: TlsConfig,
+        signal: impl std::future::Future<Output = ()>,
     ) -> Result<(), Error> {
         debug!(address = %addr, "Binding to address (HTTPS)");
         let listener = TcpListener::bind(addr).await?;
@@ -1724,10 +1774,14 @@ impl Application {
         let pipeline_stats = Arc::clone(&self.pipeline_stats);
         let write_timeout = self.pipeline_config.write_timeout;
         let limit = ConnectionLimit::new(self.pipeline_config.max_connections);
+        let mut signal = std::pin::pin!(signal);
 
         loop {
-            let permit = limit.acquire().await;
-            let (stream, client_addr) = accept_tcp(&listener).await;
+            let Some((permit, stream, client_addr)) =
+                accept_until(&limit, &listener, signal.as_mut()).await
+            else {
+                return Ok(());
+            };
             trace!(client_address = %client_addr, "HTTPS connection accepted");
 
             // Apply TCP_NODELAY if configured
@@ -2588,6 +2642,34 @@ pub(crate) fn note_auth_rejection() {
     }
 }
 
+/// The next connection for a hyper accept loop, or `None` once `signal` has
+/// completed.
+///
+/// `biased`, with the signal first: a signal that is already complete wins
+/// over a connection that is also ready, so the outcome never depends on which
+/// branch the scheduler would have picked. Both awaits are cancel-safe, and
+/// dropping the pending connection permit on a stop frees nothing that was
+/// in use.
+#[cfg(not(feature = "h1-backend"))]
+async fn accept_until(
+    limit: &ConnectionLimit,
+    listener: &TcpListener,
+    signal: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+) -> Option<(
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::net::TcpStream,
+    SocketAddr,
+)> {
+    tokio::select! {
+        biased;
+        () = signal => None,
+        accepted = async {
+            let permit = limit.acquire().await;
+            let (stream, client_addr) = accept_tcp(listener).await;
+            (permit, stream, client_addr)
+        } => Some(accepted),
+    }
+}
 /// [`accept_retrying`] over a TCP listener.
 pub(crate) async fn accept_tcp(listener: &TcpListener) -> (tokio::net::TcpStream, SocketAddr) {
     accept_retrying(|| listener.accept()).await

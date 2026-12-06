@@ -26,6 +26,14 @@ use tokio::task::JoinHandle;
 /// How long a stopped server may take to let go of its port.
 const STOP_BOUND: Duration = Duration::from_secs(1);
 
+/// How long a runtime may take to shut down around an aborted serve task.
+///
+/// Looser than [`STOP_BOUND`] because a loaded CI machine can stall a thread
+/// for a second, and still far below the failure it guards against: a server
+/// parked in the blocking pool made `shutdown_timeout` run out its whole 5 s
+/// deadline.
+const RUNTIME_SHUTDOWN_BOUND: Duration = Duration::from_secs(3);
+
 async fn ok(_req: HttpRequest) -> Result<HttpResponse, Error> {
     Ok(HttpResponse::ok().with_body(b"ok".to_vec()))
 }
@@ -124,7 +132,7 @@ fn abort_then_shut_down(rt: tokio::runtime::Runtime, task: JoinHandle<Result<(),
     rt.shutdown_timeout(Duration::from_secs(5));
     let took = start.elapsed();
     assert!(
-        took < STOP_BOUND,
+        took < RUNTIME_SHUTDOWN_BOUND,
         "runtime shutdown took {took:?}: it waited on the server instead of \
          dropping the aborted task that would stop it"
     );
@@ -280,5 +288,104 @@ fn graceful_shutdown_lets_an_in_flight_request_complete() {
         tokio::task::spawn_blocking(move || assert_port_freed(addr))
             .await
             .expect("port check");
+    });
+}
+
+/// What `listen_with_shutdown` is started with, and what the test holds to
+/// stop it.
+struct Graceful {
+    addr: SocketAddr,
+    stop: tokio::sync::oneshot::Sender<()>,
+    server: JoinHandle<Result<(), Error>>,
+}
+
+/// Run `app.listen_on_h1_until` until [`Graceful::stop`] is used, and wait
+/// until it reports its address.
+async fn spawn_graceful(app: crate::Application) -> Graceful {
+    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut bound_tx = Some(bound_tx);
+        app.listen_on_h1_until(
+            "127.0.0.1:0".parse().expect("addr"),
+            async move {
+                let _ = stop_rx.await;
+            },
+            move |addr, _| {
+                let _ = bound_tx.take().expect("bound once").send(addr);
+            },
+        )
+        .await
+    });
+    let addr = tokio::time::timeout(Duration::from_secs(5), bound_rx)
+        .await
+        .expect("bound within 5s")
+        .expect("bind address");
+    Graceful { addr, stop, server }
+}
+
+/// An idle keep-alive connection must not hold the shutdown for the whole
+/// drain window.
+///
+/// A client that has had its answer and is waiting for a next request that
+/// will never come is the common case at shutdown (browsers and pooled HTTP
+/// clients keep connections open). `armature-h1` before 0.7.2 treated it as in
+/// flight and waited out `shutdown_grace` (10 s) for it; 0.7.2 closes it at
+/// once. Needs that version: against `armature-h1` 0.7.1 from crates.io this
+/// test fails.
+#[test]
+fn graceful_shutdown_does_not_wait_for_an_idle_keep_alive_connection() {
+    use crate::{Application, Container};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let mut router = Router::new();
+        router.get("/", ok);
+        let Graceful { addr, stop, server } =
+            spawn_graceful(Application::new(Container::new(), router)).await;
+
+        // A keep-alive exchange, read to the end of its body, so the
+        // connection is idle by the time the signal fires.
+        let mut conn = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        conn.write_all(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await
+            .expect("write");
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !seen.ends_with(b"ok") {
+            let n = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut chunk))
+                .await
+                .expect("response within 5s")
+                .expect("read");
+            assert_ne!(n, 0, "closed before answering: {seen:?}");
+            seen.extend_from_slice(&chunk[..n]);
+        }
+        let seen = String::from_utf8_lossy(&seen);
+        assert!(seen.starts_with("HTTP/1.1 200"), "{seen:?}");
+
+        let start = Instant::now();
+        stop.send(())
+            .expect("server still listening for the signal");
+        let served = tokio::time::timeout(Duration::from_secs(30), server)
+            .await
+            .expect("the listen future resolved within 30s")
+            .expect("server task");
+        let took = start.elapsed();
+        assert!(served.is_ok(), "{served:?}");
+        assert!(
+            took < Duration::from_secs(1),
+            "shutdown waited {took:?} for an idle keep-alive connection"
+        );
+
+        // The server closed its end rather than leaving the peer hanging.
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut rest))
+            .await
+            .expect("EOF within 5s")
+            .expect("read");
     });
 }

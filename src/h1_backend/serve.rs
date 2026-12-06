@@ -34,6 +34,18 @@ use armature_h1::{Config, Limits, Server, ServerHandle, TcpConfig};
 use std::net::SocketAddr;
 use std::time::Duration;
 
+/// Slack added to `Config::shutdown_grace` when waiting for the server to stop
+/// after the shutdown signal.
+///
+/// The grace bounds how long in-flight requests may run; thread teardown comes
+/// on top of it, so the wait must be somewhat longer or an exactly-on-time
+/// drain would be reported as a failure.
+const STOP_MARGIN: Duration = Duration::from_secs(2);
+
+/// What the server thread reports: what `Server::serve` returned, or the
+/// message of the panic that ended the thread instead.
+type ServeOutcome = Result<std::io::Result<()>, String>;
+
 /// `armature-h1`'s stand-in for "no deadline".
 ///
 /// `Limits` takes a bare `Duration`, so an absent deadline has to be spelled as
@@ -225,6 +237,10 @@ pub(crate) async fn serve_bound(
 /// get `armature-h1`'s drain window (`Config::shutdown_grace`) to finish. The
 /// future resolves when the server thread has returned, which is after every
 /// worker has stopped.
+///
+/// That wait is bounded at `shutdown_grace` plus [`STOP_MARGIN`]: a server that has
+/// not stopped by then makes this return an error instead of waiting forever.
+/// A panic on the server thread is returned as an error carrying its message.
 pub(crate) async fn serve_bound_until(
     cfg: Config,
     state: ServeState,
@@ -239,6 +255,7 @@ pub(crate) async fn serve_bound_until(
     let tls = cfg.tls.is_some();
     let workers = cfg.workers;
     let idle_timeout = cfg.limits.idle_timeout;
+    let grace = cfg.shutdown_grace;
     // The whole-listener cap: `max_connections` here is per worker.
     crate::application::warn_if_connection_cap_exceeds_fd_limit(
         cfg.limits.max_connections.saturating_mul(workers),
@@ -280,50 +297,113 @@ pub(crate) async fn serve_bound_until(
     // waited on the server, and the server waited on the runtime to drop the
     // guard. `Runtime::shutdown_timeout` always ran out its full deadline, and
     // the server kept serving after it returned.
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("armature-h1-serve".into())
-        .spawn(move || {
-            let served = match h2 {
-                Some(h2) => server.serve_with_fallback(
-                    {
-                        let state = state.clone();
-                        move || {
-                            let state = state.clone();
-                            move |req| dispatch_via_h1(req, state.clone())
-                        }
-                    },
-                    move || HyperH2::new(state.clone(), h2.clone()),
-                ),
-                None => server.serve({
+    let done = spawn_server_thread(server_thread_name(addr), move || match h2 {
+        Some(h2) => server.serve_with_fallback(
+            {
+                let state = state.clone();
+                move || {
                     let state = state.clone();
-                    move || {
-                        let state = state.clone();
-                        move |req| dispatch_via_h1(req, state.clone())
-                    }
-                }),
-            };
-            // Nobody listening means the future was dropped, which is what
-            // stopped the server: nothing left to report to.
-            let _ = done_tx.send(served);
-        })
-        .map_err(|e| {
-            error!(address = %addr, error = %e, "failed to spawn the armature-h1 server thread");
-            crate::Error::Io(e)
-        })?;
-    let joined = {
-        let mut done = done_rx;
+                    move |req| dispatch_via_h1(req, state.clone())
+                }
+            },
+            move || HyperH2::new(state.clone(), h2.clone()),
+        ),
+        None => server.serve({
+            let state = state.clone();
+            move || {
+                let state = state.clone();
+                move |req| dispatch_via_h1(req, state.clone())
+            }
+        }),
+    })
+    .map_err(|e| {
+        error!(address = %addr, error = %e, "failed to spawn the armature-h1 server thread");
+        crate::Error::Io(e)
+    })?;
+    let finish = {
+        let mut done = done;
         let signal = std::pin::pin!(signal);
         tokio::select! {
-            joined = &mut done => joined,
+            joined = &mut done => finish_from(joined),
             () = signal => {
                 _stop.0.shutdown();
-                done.await
+                wait_for_stop(done, grace + STOP_MARGIN).await
             }
         }
     };
+    settle(finish, addr, _stop.0.is_shutting_down())
+}
 
+/// The name of the thread serving `addr`: the port tells apart the servers of
+/// a process that runs several.
+fn server_thread_name(addr: SocketAddr) -> String {
+    format!("armature-h1-serve-{}", addr.port())
+}
+
+/// Run `body` on a dedicated thread called `name`, and report how it ended.
+///
+/// A panic is caught on the thread and reported with its message. Without
+/// that, the sender would be dropped during unwinding and the caller could
+/// only say that a panic happened, never what it was.
+fn spawn_server_thread(
+    name: String,
+    body: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<tokio::sync::oneshot::Receiver<ServeOutcome>> {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name(name).spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
+            .map_err(|payload| panic_message(payload.as_ref()));
+        // Nobody listening means the future was dropped, which is what
+        // stopped the server: nothing left to report to.
+        let _ = done_tx.send(outcome);
+    })?;
+    Ok(done_rx)
+}
+
+/// The text of a panic payload, for the two types `panic!` produces.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_owned())
+}
+
+/// How waiting for the server thread ended.
+enum Finish {
+    Served(std::io::Result<()>),
+    Panicked(String),
+    /// The thread ended without reporting, which `spawn_server_thread` makes
+    /// impossible short of the process aborting.
+    Lost,
+    TimedOut(Duration),
+}
+
+fn finish_from(joined: Result<ServeOutcome, tokio::sync::oneshot::error::RecvError>) -> Finish {
     match joined {
+        Ok(Ok(served)) => Finish::Served(served),
+        Ok(Err(message)) => Finish::Panicked(message),
+        Err(_) => Finish::Lost,
+    }
+}
+
+/// Wait up to `bound` for the server thread to report.
+async fn wait_for_stop(
+    done: tokio::sync::oneshot::Receiver<ServeOutcome>,
+    bound: Duration,
+) -> Finish {
+    match tokio::time::timeout(bound, done).await {
+        Ok(joined) => finish_from(joined),
+        Err(_) => Finish::TimedOut(bound),
+    }
+}
+
+/// Turn how the server ended into `serve_bound_until`'s result.
+///
+/// `shutting_down` is whether shutdown was ever requested, by the signal or by
+/// a [`ServerHandle`].
+fn settle(finish: Finish, addr: SocketAddr, shutting_down: bool) -> Result<(), crate::Error> {
+    match finish {
         // `Server::serve` returns `Ok(())` both when it drained after a
         // shutdown signal and when every worker thread died before serving
         // anything — it joins its handles and discards the results, and a
@@ -333,26 +413,40 @@ pub(crate) async fn serve_bound_until(
         // failure, and an operator looking at a port that answers nothing and a
         // log that says the server finished. A clean exit is one somebody asked
         // for, so ask.
-        Ok(Ok(())) if !_stop.0.is_shutting_down() => {
+        Finish::Served(Ok(())) if !shutting_down => {
             error!(address = %addr, "armature-h1 workers stopped without a shutdown signal");
             Err(crate::Error::Internal(format!(
                 "armature-h1 server on {addr} exited without a shutdown signal; \
                  its worker threads stopped before serving"
             )))
         }
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(crate::Error::from(e)),
-        // The sender is dropped without sending only by a panic unwinding
-        // out of `Server::serve`.
-        Err(_) => {
-            error!(address = %addr, "the armature-h1 server thread panicked");
+        Finish::Served(Ok(())) => Ok(()),
+        Finish::Served(Err(e)) => Err(crate::Error::from(e)),
+        Finish::Panicked(message) => {
+            error!(address = %addr, %message, "the armature-h1 server thread panicked");
             Err(crate::Error::Internal(format!(
-                "armature-h1 server thread on {addr} panicked"
+                "armature-h1 server thread on {addr} panicked: {message}"
+            )))
+        }
+        Finish::Lost => {
+            error!(address = %addr, "the armature-h1 server thread ended without a result");
+            Err(crate::Error::Internal(format!(
+                "armature-h1 server thread on {addr} ended without a result"
+            )))
+        }
+        // The server was told to stop and has not. An error rather than an `Ok`
+        // with a warning: the caller asked for a stopped server, and a process
+        // that goes on to exit would otherwise leave worker threads behind
+        // while reporting success. The server is still signalled, so it ends
+        // by itself once whatever is holding a worker lets go.
+        Finish::TimedOut(bound) => {
+            error!(address = %addr, ?bound, "the armature-h1 server did not stop after the shutdown signal");
+            Err(crate::Error::Internal(format!(
+                "armature-h1 server on {addr} did not stop within {bound:?} of the shutdown signal"
             )))
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +456,86 @@ mod tests {
         "127.0.0.1:0".parse().expect("addr")
     }
 
+    /// A panic on the server thread reaches the caller with its message
+    /// rather than as a bare "thread panicked".
+    #[tokio::test]
+    async fn a_panicking_server_thread_reports_its_message() {
+        let n = 7;
+        let done = spawn_server_thread("armature-h1-serve-test".into(), move || {
+            panic!("worker pool exploded {n}")
+        })
+        .expect("spawn");
+        let finish = wait_for_stop(done, Duration::from_secs(5)).await;
+
+        let addr: SocketAddr = "127.0.0.1:8080".parse().expect("addr");
+        let err = settle(finish, addr, true).expect_err("a panic is an error");
+        let shown = err.to_string();
+        assert!(shown.contains("worker pool exploded 7"), "{shown}");
+        assert!(shown.contains("127.0.0.1:8080"), "{shown}");
+    }
+
+    /// Payloads that are neither `&str` nor `String` still produce a message.
+    #[tokio::test]
+    async fn a_panic_with_an_opaque_payload_is_still_reported() {
+        let done = spawn_server_thread("armature-h1-serve-test".into(), || {
+            std::panic::panic_any(42_u8)
+        })
+        .expect("spawn");
+        let finish = wait_for_stop(done, Duration::from_secs(5)).await;
+        let addr: SocketAddr = "127.0.0.1:8080".parse().expect("addr");
+        let shown = settle(finish, addr, true).expect_err("error").to_string();
+        assert!(shown.contains("panicked"), "{shown}");
+    }
+
+    /// The thread carries the bound port, so one of several servers in a
+    /// process can be told apart in a debugger or a crash dump.
+    #[tokio::test]
+    async fn the_server_thread_is_named_after_its_port() {
+        let bound: SocketAddr = "127.0.0.1:8080".parse().expect("addr");
+        let name = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen = std::sync::Arc::clone(&name);
+        let done = spawn_server_thread(server_thread_name(bound), move || {
+            *seen.lock().expect("lock") = std::thread::current().name().map(str::to_owned);
+            Ok(())
+        })
+        .expect("spawn");
+        let finish = wait_for_stop(done, Duration::from_secs(5)).await;
+        assert!(settle(finish, bound, true).is_ok());
+        assert_eq!(
+            name.lock().expect("lock").as_deref(),
+            Some("armature-h1-serve-8080")
+        );
+    }
+
+    /// After the signal the wait for the server is bounded: a server that never
+    /// stops is an error, not a future that never resolves.
+    #[tokio::test]
+    async fn a_server_that_never_stops_is_an_error_after_the_bound() {
+        // Held, so the channel stays open and silent, like a stuck server.
+        let (_tx, done) = tokio::sync::oneshot::channel();
+        let started = std::time::Instant::now();
+        let finish = wait_for_stop(done, Duration::from_millis(50)).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let addr: SocketAddr = "127.0.0.1:8080".parse().expect("addr");
+        let shown = settle(finish, addr, true).expect_err("error").to_string();
+        assert!(shown.contains("did not stop"), "{shown}");
+        assert!(shown.contains("127.0.0.1:8080"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_in_time_is_a_clean_exit() {
+        let done = spawn_server_thread("armature-h1-serve-test".into(), || Ok(())).expect("spawn");
+        let finish = wait_for_stop(done, Duration::from_secs(5)).await;
+        let addr: SocketAddr = "127.0.0.1:8080".parse().expect("addr");
+        assert!(settle(finish, addr, true).is_ok());
+        let done = spawn_server_thread("armature-h1-serve-test".into(), || Ok(())).expect("spawn");
+        let finish = wait_for_stop(done, Duration::from_secs(5)).await;
+        assert!(
+            settle(finish, addr, false).is_err(),
+            "a server that stopped without being asked to is still an error"
+        );
+    }
     /// `max_connections` is split across workers, rounding up.
     #[test]
     fn max_connections_is_split_per_worker() {

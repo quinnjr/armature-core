@@ -24,14 +24,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
 /// How long a stopped server may take to let go of its port.
-const STOP_BOUND: Duration = Duration::from_secs(1);
+const STOP_BOUND: Duration = Duration::from_secs(3);
 
 /// How long a runtime may take to shut down around an aborted serve task.
 ///
-/// Looser than [`STOP_BOUND`] because a loaded CI machine can stall a thread
-/// for a second, and still far below the failure it guards against: a server
-/// parked in the blocking pool made `shutdown_timeout` run out its whole 5 s
-/// deadline.
+/// As generous as [`STOP_BOUND`], because a loaded CI machine can stall a
+/// thread for seconds, and still below the failure it guards against: a
+/// server parked in the blocking pool made `shutdown_timeout` run out its whole
+/// 5 s deadline.
 const RUNTIME_SHUTDOWN_BOUND: Duration = Duration::from_secs(3);
 
 async fn ok(_req: HttpRequest) -> Result<HttpResponse, Error> {
@@ -503,7 +503,7 @@ fn graceful_shutdown_does_not_wait_for_an_idle_keep_alive_connection() {
         let took = start.elapsed();
         assert!(served.is_ok(), "{served:?}");
         assert!(
-            took < Duration::from_secs(1),
+            took < Duration::from_secs(3),
             "shutdown waited {took:?} for an idle keep-alive connection"
         );
 

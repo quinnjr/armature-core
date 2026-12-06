@@ -438,6 +438,7 @@ fn settle(finish: Finish, addr: SocketAddr, shutting_down: bool) -> Result<(), c
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1426,20 +1426,42 @@ impl Application {
     }
 
     /// Serve like [`listen_on`](Self::listen_on) until `signal` completes, then
-    /// shut down gracefully.
+    /// shut down gracefully. [`listen_https_with_shutdown`](Self::listen_https_with_shutdown)
+    /// is the HTTPS counterpart. Both serve HTTP/1.1 on either backend; the
+    /// HTTP/2, HTTP/3, h2c, dual-stack and `listen_with_config` listeners have
+    /// no graceful variant.
     ///
-    /// Once `signal` completes the server stops accepting connections. With
-    /// the default `h1-backend` feature, requests already in flight get up to
-    /// `armature-h1`'s shutdown grace (10 s) to finish, and the returned future
-    /// resolves `Ok(())` once every worker thread has stopped. On the hyper
-    /// serve path (`default-features = false`) the listener is closed and the
-    /// future resolves at once; connections already accepted keep running as
-    /// tasks on the caller's runtime until they finish.
+    /// The listener is bound before `signal` is looked at, so a bind error is
+    /// returned even if `signal` has already completed. Once it completes the
+    /// server stops accepting connections.
+    ///
+    /// # With the `h1-backend` feature (the default)
+    ///
+    /// Requests already in flight get up to `armature-h1`'s shutdown grace
+    /// (10 s) to finish, and connections idle between requests are closed at
+    /// once (with `armature-h1` 0.7.2 or later; before that they were held for
+    /// the whole grace). The future resolves `Ok(())` once every worker thread
+    /// has stopped.
+    ///
+    /// That wait is bounded: if the server has not stopped within the grace
+    /// plus 2 s, the future resolves with [`Error::Internal`] instead of
+    /// waiting forever. A panic on the server thread is returned the same way,
+    /// with the panic message. On Windows, `armature-h1` before 0.7.2 can keep a
+    /// worker blocked in `accept()` after shutdown, so with it the bound is
+    /// what you see.
+    ///
+    /// # Without it (`default-features = false`, the hyper backend)
+    ///
+    /// The listener is closed and the future resolves at once. Connections
+    /// already accepted are not waited for: they keep running as tasks on the
+    /// caller's runtime after this returns, with no deadline of their own, until
+    /// they finish or the runtime shuts down. A caller that needs them drained
+    /// has to track them itself.
     ///
     /// Dropping the future instead (or aborting the task running it) also
-    /// stops the server, without waiting for in-flight requests.
-    ///
-    /// # Example
+    /// stops the server on the `h1-backend` path, without waiting for in-flight
+    /// requests.
+    ///    /// # Example
     ///
     /// ```rust,no_run
     /// use armature_core::{Application, Container, Router};

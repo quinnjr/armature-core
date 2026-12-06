@@ -1450,18 +1450,29 @@ impl Application {
     /// worker blocked in `accept()` after shutdown, so with it the bound is
     /// what you see.
     ///
+    /// On that timeout error the server has been told to stop, but it has not
+    /// finished: its worker threads, and the port, may stay held until it does.
+    /// Process exit reclaims them. Do not bind the same address again in this
+    /// process and expect it to succeed.
+    ///
     /// # Without it (`default-features = false`, the hyper backend)
     ///
-    /// The listener is closed and the future resolves at once. Connections
-    /// already accepted are not waited for: they keep running as tasks on the
-    /// caller's runtime after this returns, with no deadline of their own, until
-    /// they finish or the runtime shuts down. A caller that needs them drained
-    /// has to track them itself.
+    /// The listener is closed, and every connection already accepted is told to
+    /// shut down gracefully: a request in flight is answered, with
+    /// `Connection: close`, and a connection idle between requests (or still in
+    /// its TLS handshake, for the HTTPS listener) is closed at once. The future
+    /// resolves `Ok(())` when all of them have ended. That wait gets the same
+    /// grace as on the `armature-h1` path (10 s). When it runs out, the
+    /// connections still open are aborted and the future resolves with
+    /// [`Error::Internal`]; unlike on the `h1-backend` path nothing is left
+    /// running, so the listener's port is free by then.
     ///
     /// Dropping the future instead (or aborting the task running it) also
     /// stops the server on the `h1-backend` path, without waiting for in-flight
-    /// requests.
-    ///    /// # Example
+    /// requests. On the hyper path it closes the listener and leaves the
+    /// connections already accepted to finish on their own, as they always have.
+    ///
+    /// # Example
     ///
     /// ```rust,no_run
     /// use armature_core::{Application, Container, Router};
@@ -1537,8 +1548,25 @@ impl Application {
         addr: SocketAddr,
         signal: impl std::future::Future<Output = ()>,
     ) -> Result<(), Error> {
+        self.listen_on_hyper_with(addr, signal, hyper_shutdown_grace(), |_| {})
+            .await
+    }
+
+    /// [`listen_on_hyper`](Self::listen_on_hyper) with the drain window chosen
+    /// by the caller, and the bound address (with `:0` resolved) reported
+    /// before the first accept.
+    #[cfg(not(feature = "h1-backend"))]
+    pub(crate) async fn listen_on_hyper_with(
+        self,
+        addr: SocketAddr,
+        signal: impl std::future::Future<Output = ()>,
+        grace: Duration,
+        on_bound: impl FnOnce(SocketAddr),
+    ) -> Result<(), Error> {
         debug!(address = %addr, "Binding to address");
         let listener = TcpListener::bind(addr).await?;
+        let bound = listener.local_addr()?;
+        on_bound(bound);
 
         #[cfg(unix)]
         let socket_tuning = self.epoll_config.clone();
@@ -1564,12 +1592,13 @@ impl Application {
         let pipeline_stats = Arc::clone(&self.pipeline_stats);
         let limit = ConnectionLimit::new(self.pipeline_config.max_connections);
         let mut signal = std::pin::pin!(signal);
+        let mut tasks = ConnectionTasks::new();
 
         loop {
             let Some((permit, stream, client_addr)) =
                 accept_until(&limit, &listener, signal.as_mut()).await
             else {
-                return Ok(());
+                return tasks.drain(bound, grace).await;
             };
             trace!(client_address = %client_addr, "Connection accepted");
 
@@ -1604,9 +1633,11 @@ impl Application {
             // Track connection
             stats.connection_opened();
 
-            tokio::spawn(async move {
+            tasks.spawn(move |mut stop| async move {
                 let _permit = permit;
-                let stats_for_close = Arc::clone(&stats);
+                // Counts the close however the task ends, an abort at the end
+                // of the drain window included.
+                let _open = OpenConnection(Arc::clone(&stats));
                 let service = service_fn(move |req: Request<IncomingBody>| {
                     let state = state.clone();
                     let stats = Arc::clone(&stats);
@@ -1616,12 +1647,12 @@ impl Application {
                     }
                 });
 
-                if let Err(err) = http_builder.serve_connection(io, service).await {
+                let conn = std::pin::pin!(http_builder.serve_connection(io, service));
+                if let Err(err) =
+                    serve_until_stopped(conn, &mut stop, |conn| conn.graceful_shutdown()).await
+                {
                     debug!(error = %err, client = %client_addr, "Error serving connection");
                 }
-
-                // Track connection close
-                stats_for_close.connection_closed();
             });
         }
     }
@@ -1682,8 +1713,10 @@ impl Application {
     /// [`listen_https_on`](Self::listen_https_on) until `signal` completes,
     /// then shut down gracefully: the TLS counterpart of
     /// [`listen_with_shutdown`](Self::listen_with_shutdown), which describes
-    /// what stopping means on each backend, how long it may take, and what
-    /// happens to the future if it is dropped instead.
+    /// what stopping means on each backend, how long it may take, what the
+    /// timeout error leaves behind (threads and a port that may stay held until
+    /// the server stops, so do not rebind it in this process), and what happens
+    /// to the future if it is dropped instead.
     ///
     /// Like [`listen_https`](Self::listen_https), the listener serves HTTP/1.1
     /// only and advertises only `http/1.1` over ALPN.
@@ -1766,8 +1799,26 @@ impl Application {
         tls_config: TlsConfig,
         signal: impl std::future::Future<Output = ()>,
     ) -> Result<(), Error> {
+        self.listen_https_hyper_with(addr, tls_config, signal, hyper_shutdown_grace(), |_| {})
+            .await
+    }
+
+    /// [`listen_https_hyper`](Self::listen_https_hyper) with the drain window
+    /// chosen by the caller, and the bound address reported before the first
+    /// accept.
+    #[cfg(not(feature = "h1-backend"))]
+    pub(crate) async fn listen_https_hyper_with(
+        self,
+        addr: SocketAddr,
+        tls_config: TlsConfig,
+        signal: impl std::future::Future<Output = ()>,
+        grace: Duration,
+        on_bound: impl FnOnce(SocketAddr),
+    ) -> Result<(), Error> {
         debug!(address = %addr, "Binding to address (HTTPS)");
         let listener = TcpListener::bind(addr).await?;
+        let bound = listener.local_addr()?;
+        on_bound(bound);
 
         #[cfg(unix)]
         let socket_tuning = self.epoll_config.clone();
@@ -1797,12 +1848,13 @@ impl Application {
         let write_timeout = self.pipeline_config.write_timeout;
         let limit = ConnectionLimit::new(self.pipeline_config.max_connections);
         let mut signal = std::pin::pin!(signal);
+        let mut tasks = ConnectionTasks::new();
 
         loop {
             let Some((permit, stream, client_addr)) =
                 accept_until(&limit, &listener, signal.as_mut()).await
             else {
-                return Ok(());
+                return tasks.drain(bound, grace).await;
             };
             trace!(client_address = %client_addr, "HTTPS connection accepted");
 
@@ -1828,11 +1880,22 @@ impl Application {
             // Track connection
             stats.connection_opened();
 
-            tokio::spawn(async move {
+            tasks.spawn(move |mut stop| async move {
                 let _permit = permit;
-                let stats_for_close = Arc::clone(&stats);
-                match tls_accept(&acceptor, stream).await {
-                    Ok(tls_stream) => {
+                // Counts the close however the task ends, an abort at the end
+                // of the drain window included.
+                let _open = OpenConnection(Arc::clone(&stats));
+                // A handshake still under way when the signal arrives is not a
+                // request in flight, so it is abandoned rather than waited for.
+                let handshake = tokio::select! {
+                    accepted = tls_accept(&acceptor, stream) => Some(accepted),
+                    () = stopped(&mut stop) => None,
+                };
+                match handshake {
+                    None => {
+                        debug!(client = %client_addr, "TLS handshake abandoned at shutdown");
+                    }
+                    Some(Ok(tls_stream)) => {
                         debug!(client = %client_addr, "TLS handshake successful");
                         let io = TokioIo::new(
                             crate::pipeline::WriteDeadline::new(tls_stream, write_timeout)
@@ -1851,17 +1914,18 @@ impl Application {
                             }
                         });
 
-                        if let Err(err) = http_builder.serve_connection(io, service).await {
+                        let conn = std::pin::pin!(http_builder.serve_connection(io, service));
+                        if let Err(err) =
+                            serve_until_stopped(conn, &mut stop, |conn| conn.graceful_shutdown())
+                                .await
+                        {
                             debug!(error = %err, client = %client_addr, "Error serving HTTPS connection");
                         }
                     }
-                    Err(err) => {
+                    Some(Err(err)) => {
                         debug!(error = %err, client = %client_addr, "TLS handshake failed");
                     }
                 }
-
-                // Track connection close
-                stats_for_close.connection_closed();
             });
         }
     }
@@ -2692,6 +2756,118 @@ async fn accept_until(
         } => Some(accepted),
     }
 }
+
+/// The drain window of the hyper listeners' graceful shutdown: the one the
+/// `armature-h1` path gets, which is `armature-h1`'s own default
+/// (`Config::shutdown_grace`, 10 s) since `h1_config` leaves it alone.
+#[cfg(not(feature = "h1-backend"))]
+fn hyper_shutdown_grace() -> Duration {
+    armature_h1::Config::new(SocketAddr::from(([127, 0, 0, 1], 0))).shutdown_grace
+}
+
+/// The connection tasks of a hyper accept loop, so that a shutdown can wait for
+/// them and, when its window runs out, cut them.
+///
+/// Every task gets a receiver for the stop flag [`drain`](Self::drain) raises.
+/// Dropping the set without draining leaves the tasks running, detached, which
+/// is what a listener with no shutdown signal has always done when its future
+/// was dropped: a `JoinSet` would abort them instead.
+#[cfg(not(feature = "h1-backend"))]
+struct ConnectionTasks {
+    tasks: tokio::task::JoinSet<()>,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(not(feature = "h1-backend"))]
+impl ConnectionTasks {
+    fn new() -> Self {
+        Self {
+            tasks: tokio::task::JoinSet::new(),
+            stop: tokio::sync::watch::channel(false).0,
+        }
+    }
+
+    /// Run the task `task` builds, handing it the stop flag. Finished tasks
+    /// are collected first, so a long-lived listener does not accumulate them.
+    fn spawn<Fut>(&mut self, task: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> Fut)
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        while self.tasks.try_join_next().is_some() {}
+        self.tasks.spawn(task(self.stop.subscribe()));
+    }
+
+    /// Tell every task to stop, and wait for them for up to `grace`.
+    ///
+    /// Tasks still running when it ends are aborted, and the result is the
+    /// same [`Error::Internal`] the `armature-h1` path returns when its server
+    /// does not stop in time.
+    async fn drain(mut self, addr: SocketAddr, grace: Duration) -> Result<(), Error> {
+        self.stop.send_replace(true);
+        let all_done = async { while self.tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(grace, all_done).await.is_ok() {
+            return Ok(());
+        }
+        let cut = self.tasks.len();
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+        error!(address = %addr, ?grace, cut, "connections still open at the end of the shutdown grace were closed");
+        Err(Error::Internal(format!(
+            "server on {addr} did not stop within {grace:?} of the shutdown signal; \
+             {cut} connection(s) were closed"
+        )))
+    }
+}
+
+#[cfg(not(feature = "h1-backend"))]
+impl Drop for ConnectionTasks {
+    fn drop(&mut self) {
+        self.tasks.detach_all();
+    }
+}
+
+/// Resolves once the stop flag of a [`ConnectionTasks`] is raised, and never
+/// if its owner is dropped without raising it.
+#[cfg(not(feature = "h1-backend"))]
+async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    if stop.wait_for(|stopped| *stopped).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Drive a hyper connection until it ends. When the stop flag is raised first,
+/// `graceful` asks it to finish the request in flight and close, and it is
+/// then driven to its end: an idle connection closes at once, a busy one when
+/// its response has been written.
+#[cfg(not(feature = "h1-backend"))]
+async fn serve_until_stopped<C>(
+    mut conn: std::pin::Pin<&mut C>,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    graceful: impl FnOnce(std::pin::Pin<&mut C>),
+) -> Result<(), hyper::Error>
+where
+    C: std::future::Future<Output = Result<(), hyper::Error>>,
+{
+    tokio::select! {
+        served = conn.as_mut() => return served,
+        () = stopped(stop) => {}
+    }
+    graceful(conn.as_mut());
+    conn.await
+}
+
+/// Counts a hyper connection as closed in [`PipelineStats`] when dropped, which
+/// is when its task ends by whatever route.
+#[cfg(not(feature = "h1-backend"))]
+struct OpenConnection(Arc<PipelineStats>);
+
+#[cfg(not(feature = "h1-backend"))]
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        self.0.connection_closed();
+    }
+}
+
 /// [`accept_retrying`] over a TCP listener.
 pub(crate) async fn accept_tcp(listener: &TcpListener) -> (tokio::net::TcpStream, SocketAddr) {
     accept_retrying(|| listener.accept()).await

@@ -1425,6 +1425,51 @@ impl Application {
         served
     }
 
+    /// Serve like [`listen_on`](Self::listen_on) until `signal` completes, then
+    /// shut down gracefully.
+    ///
+    /// Once `signal` completes the server stops accepting connections. With
+    /// the default `h1-backend` feature, requests already in flight get up to
+    /// `armature-h1`'s shutdown grace (10 s) to finish, and the returned future
+    /// resolves `Ok(())` once every worker thread has stopped. On the hyper
+    /// serve path (`default-features = false`) the listener is closed and the
+    /// future resolves at once; connections already accepted keep running as
+    /// tasks on the caller's runtime until they finish.
+    ///
+    /// Dropping the future instead (or aborting the task running it) also
+    /// stops the server, without waiting for in-flight requests.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use armature_core::{Application, Container, Router};
+    ///
+    /// # async fn example() -> Result<(), armature_core::Error> {
+    /// let app = Application::new(Container::new(), Router::new());
+    /// app.listen_with_shutdown(([127, 0, 0, 1], 8080), async {
+    ///     let _ = tokio::signal::ctrl_c().await;
+    /// })
+    /// .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn listen_with_shutdown(
+        self,
+        addr: impl Into<SocketAddr>,
+        signal: impl std::future::Future<Output = ()>,
+    ) -> Result<(), Error> {
+        let addr = addr.into();
+        // See `listen_on` for the binding-then-`served` shape.
+        #[cfg(feature = "h1-backend")]
+        let served = self.listen_on_h1_until(addr, signal, |_, _| {}).await;
+        #[cfg(not(feature = "h1-backend"))]
+        let served = tokio::select! {
+            served = self.listen_on_hyper(addr) => served,
+            () = signal => Ok(()),
+        };
+        served
+    }
+
     /// `listen_on` over `armature-h1`'s thread-per-core server.
     ///
     /// Binding, accepting, TLS, and the per-connection loop all move into
@@ -1443,10 +1488,24 @@ impl Application {
     /// `SO_REUSEPORT`).
     #[cfg(feature = "h1-backend")]
     async fn listen_on_h1(self, addr: SocketAddr) -> Result<(), Error> {
+        self.listen_on_h1_until(addr, std::future::pending(), |_, _| {})
+            .await
+    }
+
+    /// [`listen_on_h1`](Self::listen_on_h1), stopping gracefully once `signal`
+    /// completes, and reporting the bound address (with `:0` resolved) and the
+    /// server's handle before serving starts.
+    #[cfg(feature = "h1-backend")]
+    pub(crate) async fn listen_on_h1_until(
+        self,
+        addr: SocketAddr,
+        signal: impl std::future::Future<Output = ()>,
+        on_bound: impl FnOnce(SocketAddr, armature_h1::ServerHandle),
+    ) -> Result<(), Error> {
         let state = self.serve_state();
         let cfg =
             crate::h1_backend::h1_config(addr, &self.pipeline_config, self.max_body_size, None);
-        crate::h1_backend::serve(cfg, state, None).await
+        crate::h1_backend::serve::serve_bound_until(cfg, state, None, signal, on_bound).await
     }
 
     /// `listen_on` over `hyper::server::conn::http1`.

@@ -9,11 +9,13 @@
 //! no synchronization, and handler futures need not be `Send`.
 //!
 //! Blocking is exactly what must not happen on the multi-threaded runtime the
-//! caller is already inside, so [`serve`] hands the whole server to
-//! `spawn_blocking` and awaits the join handle. `Application::listen_on` keeps
-//! its `async fn` signature and its behaviour of running until shutdown; the
-//! thread it would have occupied is a blocking-pool thread instead of a
-//! runtime worker.
+//! caller is already inside, so [`serve`] hands the whole server to a
+//! dedicated thread and awaits its result over a channel.
+//! `Application::listen_on` keeps its `async fn` signature and its behaviour
+//! of running until shutdown. The thread is deliberately not one from the
+//! runtime's blocking pool: a runtime shutting down waits for that pool before
+//! it drops its tasks, and dropping the task that awaits the server is what
+//! stops it (see [`serve_bound`]).
 //!
 //! # What the service factory has to satisfy
 //!
@@ -52,8 +54,8 @@ const NO_DEADLINE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// releases everything it was doing; `armature-h1`'s is that the server owns OS
 /// threads which no future's drop can reach. Held inside the serve future, this
 /// makes the first imply the second — so a cancelled `listen_on` closes the
-/// listener rather than leaving a bound socket and a runtime that hangs at drop
-/// waiting on a blocking task nothing will ever end.
+/// listener rather than leaving a bound socket and worker threads serving
+/// after their owner is gone.
 ///
 /// Dropping it after a clean exit signals a server that has already stopped,
 /// which [`ServerHandle::shutdown`] treats as the no-op it is.
@@ -186,7 +188,7 @@ pub(crate) fn h1_config(
 /// Dropping this future stops the server. That is worth stating because it is
 /// not what cancelling a future normally achieves here: `armature-h1`'s workers
 /// are OS threads it owns, not tasks, and the future being dropped is only
-/// awaiting the blocking-pool thread they were launched from — cancelling it
+/// awaiting the thread they were launched from — cancelling it
 /// reaches none of them. So the future carries a guard that signals shutdown on
 /// drop, which is what makes the idiom every caller already writes
 /// (`select! { _ = app.listen_on(addr) => {}, _ = ctrl_c() => {} }`) actually
@@ -212,6 +214,22 @@ pub(crate) async fn serve_bound(
     cfg: Config,
     state: ServeState,
     h2: Option<H2ConnectionServer>,
+    on_bound: impl FnOnce(SocketAddr, ServerHandle),
+) -> Result<(), crate::Error> {
+    serve_bound_until(cfg, state, h2, std::future::pending(), on_bound).await
+}
+
+/// [`serve_bound`], shutting down gracefully once `signal` completes.
+///
+/// After `signal`, the workers stop accepting and the in-flight connections
+/// get `armature-h1`'s drain window (`Config::shutdown_grace`) to finish. The
+/// future resolves when the server thread has returned, which is after every
+/// worker has stopped.
+pub(crate) async fn serve_bound_until(
+    cfg: Config,
+    state: ServeState,
+    h2: Option<H2ConnectionServer>,
+    signal: impl Future<Output = ()>,
     on_bound: impl FnOnce(SocketAddr, ServerHandle),
 ) -> Result<(), crate::Error> {
     // Read before `cfg` moves into `bind`, so a failure can name the address it
@@ -250,29 +268,60 @@ pub(crate) async fn serve_bound(
     // closure, and safe even in the window before serving begins.
     let _stop = ShutdownOnDrop(server.handle());
 
-    // The whole server, threads and all, moves onto a blocking-pool thread:
+    // The whole server, threads and all, moves onto a thread of its own:
     // `Server::serve` blocks until shutdown, and blocking a runtime worker
     // would stall every other task the caller has running.
-    let joined = tokio::task::spawn_blocking(move || match h2 {
-        Some(h2) => server.serve_with_fallback(
-            {
-                let state = state.clone();
-                move || {
+    //
+    // A dedicated thread, not `spawn_blocking`. A runtime shutting down waits
+    // for its blocking pool *before* it drops its remaining tasks, and dropping
+    // the task holding this future is what fires `_stop`. With the server in
+    // the blocking pool, a `listen_on` task that was aborted but not yet
+    // dropped deadlocked the runtime's shutdown against itself: the runtime
+    // waited on the server, and the server waited on the runtime to drop the
+    // guard. `Runtime::shutdown_timeout` always ran out its full deadline, and
+    // the server kept serving after it returned.
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("armature-h1-serve".into())
+        .spawn(move || {
+            let served = match h2 {
+                Some(h2) => server.serve_with_fallback(
+                    {
+                        let state = state.clone();
+                        move || {
+                            let state = state.clone();
+                            move |req| dispatch_via_h1(req, state.clone())
+                        }
+                    },
+                    move || HyperH2::new(state.clone(), h2.clone()),
+                ),
+                None => server.serve({
                     let state = state.clone();
-                    move |req| dispatch_via_h1(req, state.clone())
-                }
-            },
-            move || HyperH2::new(state.clone(), h2.clone()),
-        ),
-        None => server.serve({
-            let state = state.clone();
-            move || {
-                let state = state.clone();
-                move |req| dispatch_via_h1(req, state.clone())
+                    move || {
+                        let state = state.clone();
+                        move |req| dispatch_via_h1(req, state.clone())
+                    }
+                }),
+            };
+            // Nobody listening means the future was dropped, which is what
+            // stopped the server: nothing left to report to.
+            let _ = done_tx.send(served);
+        })
+        .map_err(|e| {
+            error!(address = %addr, error = %e, "failed to spawn the armature-h1 server thread");
+            crate::Error::Io(e)
+        })?;
+    let joined = {
+        let mut done = done_rx;
+        let signal = std::pin::pin!(signal);
+        tokio::select! {
+            joined = &mut done => joined,
+            () = signal => {
+                _stop.0.shutdown();
+                done.await
             }
-        }),
-    })
-    .await;
+        }
+    };
 
     match joined {
         // `Server::serve` returns `Ok(())` both when it drained after a
@@ -293,10 +342,12 @@ pub(crate) async fn serve_bound(
         }
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(crate::Error::from(e)),
-        Err(join) => {
-            error!(error = %join, "the armature-h1 server thread did not exit cleanly");
+        // The sender is dropped without sending only by a panic unwinding
+        // out of `Server::serve`.
+        Err(_) => {
+            error!(address = %addr, "the armature-h1 server thread panicked");
             Err(crate::Error::Internal(format!(
-                "armature-h1 server thread panicked: {join}"
+                "armature-h1 server thread on {addr} panicked"
             )))
         }
     }

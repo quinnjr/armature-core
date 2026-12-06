@@ -95,22 +95,20 @@ where
         .expect("bind address");
     let out = body(addr).await;
 
-    // Shut down rather than abort. The workers are OS threads owned by
-    // `armature-h1`, so aborting the task awaiting them leaves them running —
-    // and the runtime's own drop then blocks forever waiting on the
-    // `spawn_blocking` that holds them. `shutdown` is the only thing that ends
-    // them, which is why `serve_bound` hands the handle out at all.
+    // Shut down through the handle rather than abort, so that the server's
+    // own result can be asserted on below: an aborted task reports only that
+    // it was cancelled. (Aborting does stop the server too; see
+    // `shutdown_tests`.)
     handle.shutdown();
     // Both layers are checked rather than discarded. A server that will not
-    // stop is not a slow test: its worker threads are still held by the
-    // `spawn_blocking` inside `serve_bound`, so the runtime's own drop blocks
-    // on them and the suite hangs with no test named as the one that failed.
-    // Failing here names it.
+    // stop is not a slow test: its worker threads keep running, and the test
+    // would hang with no test named as the one that failed. Failing here
+    // names it.
     let served = tokio::time::timeout(Duration::from_secs(10), server)
         .await
         .expect(
             "the server did not stop within 10s of being told to; its worker \
-             threads are still held, and the runtime will block at drop",
+             threads are still running",
         )
         .expect("the task running the server panicked");
     // The third layer, and the one that is not about hanging. `serve_bound`

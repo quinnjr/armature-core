@@ -43,5 +43,7 @@ pub(crate) mod bridge;
 mod e2e_tests;
 pub(crate) mod h2_fallback;
 pub(crate) mod serve;
+#[cfg(test)]
+mod shutdown_tests;
 
 pub(crate) use serve::{h1_config, serve};

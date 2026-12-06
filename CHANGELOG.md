@@ -10,6 +10,15 @@ Changes at or before `0.6.0` are recorded in the workspace
 
 ## [Unreleased]
 
+### Added
+
+- `Application::listen_with_shutdown(addr, signal)`: serve like `listen_on` until `signal` completes, then stop accepting. With the `h1-backend` feature, in-flight requests get `armature-h1`'s shutdown grace to finish and the future resolves once every worker thread has stopped. On the hyper path the listener closes at once and accepted connections finish as tasks on the caller's runtime.
+
+### Fixed
+
+- `h1-backend`: aborting a task running `listen_on` (or any `listen_https*` / `listen_with_config` listener) no longer stalls the runtime's shutdown. The `armature-h1` server ran on `spawn_blocking`, and a runtime shutting down waits for its blocking pool before it drops its tasks. Dropping the task is what signals the server to stop, so `Runtime::shutdown_timeout` always ran out its full deadline, and the server kept its port and threads after it returned. The server now runs on a dedicated thread.
+- On Windows, a stopped `armature-h1` server can still keep a worker blocked in `accept()` until `armature-h1` 0.7.2, which fixes that.
+
 ## [0.14.0] - 2026-12-04
 
 ### Changed

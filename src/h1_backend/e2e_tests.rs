@@ -95,22 +95,20 @@ where
         .expect("bind address");
     let out = body(addr).await;
 
-    // Shut down rather than abort. The workers are OS threads owned by
-    // `armature-h1`, so aborting the task awaiting them leaves them running —
-    // and the runtime's own drop then blocks forever waiting on the
-    // `spawn_blocking` that holds them. `shutdown` is the only thing that ends
-    // them, which is why `serve_bound` hands the handle out at all.
+    // Shut down through the handle rather than abort, so that the server's
+    // own result can be asserted on below: an aborted task reports only that
+    // it was cancelled. (Aborting does stop the server too; see
+    // `shutdown_tests`.)
     handle.shutdown();
     // Both layers are checked rather than discarded. A server that will not
-    // stop is not a slow test: its worker threads are still held by the
-    // `spawn_blocking` inside `serve_bound`, so the runtime's own drop blocks
-    // on them and the suite hangs with no test named as the one that failed.
-    // Failing here names it.
+    // stop is not a slow test: its worker threads keep running, and the test
+    // would hang with no test named as the one that failed. Failing here
+    // names it.
     let served = tokio::time::timeout(Duration::from_secs(10), server)
         .await
         .expect(
             "the server did not stop within 10s of being told to; its worker \
-             threads are still held, and the runtime will block at drop",
+             threads are still running",
         )
         .expect("the task running the server panicked");
     // The third layer, and the one that is not about hanging. `serve_bound`
@@ -1139,23 +1137,38 @@ async fn dropping_the_serve_future_stops_the_listener() {
     // Retried rather than checked once: the workers are OS threads unwinding
     // asynchronously, so the listener closes shortly after the drop rather
     // than during it.
-    let mut refused = false;
-    for _ in 0..100 {
-        match tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(addr))
-            .await
-        {
-            Ok(Err(_)) => {
-                refused = true;
-                break;
-            }
-            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+    //
+    // Either of two facts proves the listener is closed. The port can be bound
+    // again, which no platform this runs on allows while a listener holds it.
+    // Or a connect is refused. The connect alone is not enough on Windows: it
+    // retries the SYN after an RST, so a refused connect to loopback takes
+    // about 2s to fail, and a per-attempt timeout below that never sees the
+    // refusal at all. Hence the per-attempt bound well above 2s, inside an
+    // overall deadline.
+    const DEADLINE: Duration = Duration::from_secs(10);
+    const CONNECT_BOUND: Duration = Duration::from_secs(5);
+    let start = std::time::Instant::now();
+    let mut last = String::from("no attempt made");
+    let closed = loop {
+        if std::net::TcpListener::bind(addr).is_ok() {
+            break true;
         }
-    }
+        match tokio::time::timeout(CONNECT_BOUND, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Err(_)) => break true,
+            Ok(Ok(_)) => last = String::from("connect succeeded"),
+            Err(_) => last = format!("connect neither succeeded nor failed in {CONNECT_BOUND:?}"),
+        }
+        if start.elapsed() >= DEADLINE {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert!(
-        refused,
-        "the listener on {addr} was still accepting 5s after the serve future \
-         was dropped, so a cancelled `listen_on` leaves a bound socket and \
-         workers still serving requests nobody is waiting for"
+        closed,
+        "the listener on {addr} was still accepting {:?} after the serve future \
+         was dropped ({last}), so a cancelled `listen_on` leaves a bound socket \
+         and workers still serving requests nobody is waiting for",
+        start.elapsed()
     );
 }
 

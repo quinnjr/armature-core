@@ -165,6 +165,8 @@ pub mod hmr;
 pub mod http;
 pub mod http2;
 pub mod http3;
+#[cfg(all(test, not(feature = "h1-backend")))]
+mod hyper_shutdown_tests;
 pub mod interceptor;
 pub mod io_uring;
 pub mod json;

@@ -10,6 +10,12 @@ Changes at or before `0.6.0` are recorded in the workspace
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-07
+
+### Changed
+
+- Requires `armature-h1` 0.7.2.
+
 ### Added
 
 - `Application::listen_with_shutdown(addr, signal)` and `Application::listen_https_with_shutdown(addr, tls, signal)`: serve like `listen_on` / `listen_https_on` until `signal` completes, then stop accepting. The listener is bound before the signal is looked at, so a bind error is returned even when the signal has already completed. With the `h1-backend` feature, in-flight requests get `armature-h1`'s shutdown grace to finish, idle keep-alive connections are closed at once, and the future resolves once every worker thread has stopped, or with an error if they have not within the grace plus 2 s. On the hyper path (without `h1-backend`) every accepted connection is told to shut down gracefully and the future resolves once they have ended: a request in flight is answered and its connection closed, idle connections and unfinished TLS handshakes are closed at once, and connections still open after the same 10 s grace are aborted and reported as an error. If the timeout error is returned, the server has been told to stop but its threads and port may stay held until it does (process exit reclaims them), so do not rebind the address in the same process.

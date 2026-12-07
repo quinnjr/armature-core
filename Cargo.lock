@@ -129,9 +129,9 @@ dependencies = [
 
 [[package]]
 name = "armature-h1"
-version = "0.7.0"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59456be3ce92718a55e4cf167d5f31777e96d7a67ef2852de5243573ef35c369"
+checksum = "cc9f88a99d22a17ffb4150fb996f992bc63b6b409145ab1f8f55566cd28aee1a"
 dependencies = [
  "bytes",
  "core_affinity",

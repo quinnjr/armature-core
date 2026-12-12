@@ -9,7 +9,7 @@ release.
 ## Reporting a vulnerability
 
 Please report vulnerabilities privately through GitHub's
-[private vulnerability reporting](https://github.com/quinnjr/armature-core/security/advisories/new)
+[private vulnerability reporting](https://github.com/armature-framework/armature-core/security/advisories/new)
 rather than in a public issue or pull request.
 
 Include the affected version and feature flags, the transport involved

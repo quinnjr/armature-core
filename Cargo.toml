@@ -6,8 +6,8 @@ rust-version = "1.100"
 autobenches = false  # Disable auto-discovery, use explicit [[bench]] only
 authors = ["Joseph Quinn <quinn.josephr@proton.me>"]
 license = "Apache-2.0"
-repository = "https://github.com/quinnjr/armature-core"
-homepage = "https://quinnjr.github.io/armature"
+repository = "https://github.com/armature-framework/armature-core"
+homepage = "https://armature-framework.github.io/armature"
 description = "High-performance async HTTP framework core - routing, handlers, middleware"
 keywords = ["http", "async", "web", "framework"]
 categories = ["web-programming::http-server", "asynchronous"]
@@ -44,7 +44,7 @@ httparse = "1.10"
 memchr = "2.8"  # SIMD-optimized byte search
 
 # Optional SIMD JSON - significantly faster on x86_64 with AVX2
-simd-json = { version = "0.18", optional = true }
+simd-json = { version = "0.19", optional = true }
 
 # Arena allocator for per-request batch allocations
 bumpalo = { version = "3.20", features = ["collections"] }
@@ -71,7 +71,7 @@ regex = "1.13"
 parking_lot = "0.12"
 
 # Bounded caches
-lru = "0.18"
+lru = "0.19"
 
 # Hot Module Reload (HMR)
 notify = "8.2"
